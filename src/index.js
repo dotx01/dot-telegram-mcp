@@ -44,8 +44,23 @@ const eventDefinition = {
 };
 function callbackURL(value, env) {
   const u = new URL(value);
-  const allowed = String(env.MCP_CALLBACK_HOSTS || 'chatgpt.com,api.openai.com').split(',').map(s=>s.trim().toLowerCase());
-  if (u.protocol !== 'https:' || u.username || u.password || u.port || u.hash || !allowed.includes(u.hostname)) throw new Error('callback_host_not_allowed');
+
+  const allowed = String(
+    env.MCP_CALLBACK_HOSTS ||
+    'chatgpt.com,api.openai.com,connectors.api.openai.com'
+  ).split(',').map(s => s.trim().toLowerCase());
+
+  if (
+    u.protocol !== 'https:' ||
+    u.username ||
+    u.password ||
+    u.port ||
+    u.hash ||
+    !allowed.includes(u.hostname)
+  ) {
+    throw new Error('callback_host_not_allowed');
+  }
+
   return u.href;
 }
 function signingKey(secret) {
@@ -74,8 +89,8 @@ async function subscribe(p,env) {
   if(p.name!==EVENT_NAME || p.delivery?.mode!=='webhook' || (p.arguments && (typeof p.arguments!=='object'||Array.isArray(p.arguments)||Object.keys(p.arguments).length))) throw new Error('invalid_arguments');
   signingKey(p.delivery.secret);
   let url;
-  try { url=callbackURL(p.delivery.url,env); } catch { let host='invalid'; try {host=new URL(p.delivery.url).hostname;}catch{} console.warn('MCP callback rejected hostname:',host); throw new Error('callback_host_not_allowed'); }
-  const id=await subscriptionId(url);
+  const id=await subscriptionId(url);  try { url=callbackURL(p.delivery.url,env); } catch { let host='invalid'; try {host=new URL(p.delivery.url).hostname;}catch{} console.warn('MCP callback rejected hostname:',host); throw new Error('callback_host_not_allowed'); }
+
   const requested=p.ttlMs;
   if(requested!==undefined && requested!==null && (!Number.isFinite(requested)||requested<=0)) throw new Error('invalid_arguments');
   const ttl=Math.min(7*86400000,Math.max(60000,requested??86400000));
