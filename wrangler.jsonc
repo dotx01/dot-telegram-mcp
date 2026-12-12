@@ -2,12 +2,39 @@
   "name": "dot-telegram-mcp",
   "main": "src/index.js",
   "compatibility_date": "2026-12-12",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
   "workers_dev": true,
+  "keep_vars": true,
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
       "id": "c9efe02c612d4ada8417809f11838827"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REPLY_GUARD",
+        "class_name": "ReplyGuard"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "ReplyGuard"
+      ]
     }
   ]
 }
