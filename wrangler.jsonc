@@ -1,0 +1,6 @@
+{
+  "name": "dot-telegram-mcp",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-12",
+  "workers_dev": true
+}
