@@ -44,23 +44,8 @@ const eventDefinition = {
 };
 function callbackURL(value, env) {
   const u = new URL(value);
-
-  const allowed = String(
-    env.MCP_CALLBACK_HOSTS ||
-    'chatgpt.com,api.openai.com,connectors.api.openai.com'
-  ).split(',').map(s => s.trim().toLowerCase());
-
-  if (
-    u.protocol !== 'https:' ||
-    u.username ||
-    u.password ||
-    u.port ||
-    u.hash ||
-    !allowed.includes(u.hostname)
-  ) {
-    throw new Error('callback_host_not_allowed');
-  }
-
+  const allowed = String(env.MCP_CALLBACK_HOSTS || 'chatgpt.com,api.openai.com,connectors.api.openai.com').split(',').map(s=>s.trim().toLowerCase());
+  if (u.protocol !== 'https:' || u.username || u.password || u.port || u.hash || !allowed.includes(u.hostname)) throw new Error('callback_host_not_allowed');
   return u.href;
 }
 function signingKey(secret) {
@@ -85,21 +70,51 @@ async function subscriptionId(url) {
   const digest=await crypto.subtle.digest('SHA-256',encoder.encode(JSON.stringify([OWNER_ID,url,EVENT_NAME,{}])));
   return 'sub_'+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
 }
+// Diagnostic logs contain only fixed labels, booleans and HTTP status codes.
 async function subscribe(p,env) {
-  if(p.name!==EVENT_NAME || p.delivery?.mode!=='webhook' || (p.arguments && (typeof p.arguments!=='object'||Array.isArray(p.arguments)||Object.keys(p.arguments).length))) throw new Error('invalid_arguments');
-  signingKey(p.delivery.secret);
-  let url;
-  const id=await subscriptionId(url);  try { url=callbackURL(p.delivery.url,env); } catch { let host='invalid'; try {host=new URL(p.delivery.url).hostname;}catch{} console.warn('MCP callback rejected hostname:',host); throw new Error('callback_host_not_allowed'); }
-
-  const requested=p.ttlMs;
-  if(requested!==undefined && requested!==null && (!Number.isFinite(requested)||requested<=0)) throw new Error('invalid_arguments');
-  const ttl=Math.min(7*86400000,Math.max(60000,requested??86400000));
-  const sub={id,owner:OWNER_ID,url,secret:p.delivery.secret,expires:Date.now()+ttl};
-  const challenge=crypto.randomUUID();
-  const response=await signedPost(sub,{type:'verification',challenge},'msg_verification_'+crypto.randomUUID(),env);
-  if(!response.ok || !equal((await response.json()).challenge,challenge)) throw new Error('challenge_failed');
-  await env.OAUTH_KV.put(PREFIX+id,JSON.stringify(sub),{expirationTtl:Math.max(60,Math.ceil(ttl/1000))});
-  return {id,refreshBefore:new Date(sub.expires).toISOString(),cursor:null,truncated:false};
+  let stage='validate_arguments';
+  try {
+    console.info('MCP subscribe start', {
+      event_matches:p.name===EVENT_NAME,
+      webhook_mode:p.delivery?.mode==='webhook',
+      has_secret:typeof p.delivery?.secret==='string',
+      has_url:typeof p.delivery?.url==='string'
+    });
+    if(p.name!==EVENT_NAME || p.delivery?.mode!=='webhook' || (p.arguments && (typeof p.arguments!=='object'||Array.isArray(p.arguments)||Object.keys(p.arguments).length))) throw new Error('invalid_arguments');
+    stage='validate_signing_key';
+    signingKey(p.delivery.secret);
+    console.info('MCP signing key validation passed');
+    stage='validate_callback';
+    const url=callbackURL(p.delivery.url,env);
+    console.info('MCP callback validation passed');
+    stage='prepare_subscription';
+    const id=await subscriptionId(url);
+    const requested=p.ttlMs;
+    if(requested!==undefined && requested!==null && (!Number.isFinite(requested)||requested<=0)) throw new Error('invalid_arguments');
+    const ttl=Math.min(7*86400000,Math.max(60000,requested??86400000));
+    const sub={id,owner:OWNER_ID,url,secret:p.delivery.secret,expires:Date.now()+ttl};
+    const challenge=crypto.randomUUID();
+    stage='verification_fetch';
+    console.info('MCP callback verification sending');
+    const response=await signedPost(sub,{type:'verification',challenge},'msg_verification_'+crypto.randomUUID(),env);
+    console.info('MCP callback verification HTTP', {status:response.status});
+    stage='verification_response_status';
+    if(!response.ok) throw new Error('challenge_failed');
+    stage='verification_response_json';
+    const verification=await response.json();
+    stage='verification_challenge_match';
+    const matches=equal(verification?.challenge,challenge);
+    console.info('MCP callback challenge check',{matches});
+    if(!matches) throw new Error('challenge_failed');
+    stage='kv_save';
+    await env.OAUTH_KV.put(PREFIX+id,JSON.stringify(sub),{expirationTtl:Math.max(60,Math.ceil(ttl/1000))});
+    console.info('MCP subscription saved');
+    return {id,refreshBefore:new Date(sub.expires).toISOString(),cursor:null,truncated:false};
+  } catch(e) {
+    const safeReasons=['invalid_arguments','invalid_secret','callback_host_not_allowed','challenge_failed'];
+    console.warn('MCP subscription failed',{stage,reason:safeReasons.includes(e?.message)?e.message:'unexpected_error'});
+    throw e;
+  }
 }
 async function unsubscribe(p,env) {
   if(typeof p.id!=='string'||!/^sub_[a-f0-9]{64}$/.test(p.id)) throw new Error('invalid_arguments');
@@ -150,7 +165,7 @@ async function receiveTelegram(request, env) {
     await env.OAUTH_KV.put(`telegram:message:${order}:${update.update_id}`,JSON.stringify(record),{expirationTtl:86400});
     if (!(await deliverTelegram(record,env))) return new Response('Retry',{status:500});
     return new Response('OK');
-  } catch { return new Response('Retry',{status:500}); }
+  } catch { console.warn('Telegram webhook processing failed'); return new Response('Retry',{status:500}); }
 }
 
 const mcpHandler = {
@@ -160,14 +175,16 @@ const mcpHandler = {
     let msg;
     try { msg = await request.json(); } catch { return Response.json({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Parse error'}}); }
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return Response.json({jsonrpc:'2.0',id:null,error:{code:-32600,message:'Invalid request'}});
+    const knownMethods=['initialize','ping','events/list','events/subscribe','events/unsubscribe','tools/list','tools/call','notifications/initialized'];
+    console.info('MCP method received',{method:knownMethods.includes(msg.method)?msg.method:'other',has_id:msg.id!==undefined});
     if (msg.id === undefined) return new Response(null,{status:202});
     const reply = result => Response.json({jsonrpc:'2.0',id:msg.id,result});
-    if (msg.method === 'initialize') return reply({protocolVersion:'2025-03-26',capabilities:{tools:{},events:{}},serverInfo:{name:'dot-telegram-mcp',version:'5.0.0'}});
+    if (msg.method === 'initialize') return reply({protocolVersion:'2025-03-26',capabilities:{tools:{},events:{}},serverInfo:{name:'dot-telegram-mcp',version:'5.1.0'}});
     if (msg.method === 'ping') return reply({});
     if (msg.method === 'events/list') return reply({events:[eventDefinition]});
     if (msg.method === 'events/subscribe' || msg.method === 'events/unsubscribe') {
-      try { return reply(await (msg.method === 'events/subscribe' ? subscribe(msg.params || {},env) : unsubscribe(msg.params || {},env))); }
-      catch(e) { const invalid=['invalid_arguments','invalid_secret'].includes(e.message); return Response.json({jsonrpc:'2.0',id:msg.id,error:{code:invalid?-32602:-32015,message:invalid?'Invalid subscription parameters':'CallbackEndpointError',data:{reason:invalid?'invalid_arguments':e.message==='callback_host_not_allowed'?'callback_host_not_allowed':'challenge_failed'}}}); }
+      try { const result=await (msg.method === 'events/subscribe' ? subscribe(msg.params || {},env) : unsubscribe(msg.params || {},env)); console.info('MCP event RPC success',{method:msg.method}); return reply(result); }
+      catch(e) { const invalid=['invalid_arguments','invalid_secret'].includes(e.message); console.warn('MCP event RPC error',{method:msg.method,code:invalid?-32602:-32015}); return Response.json({jsonrpc:'2.0',id:msg.id,error:{code:invalid?-32602:-32015,message:invalid?'Invalid subscription parameters':'CallbackEndpointError',data:{reason:invalid?'invalid_arguments':e.message==='callback_host_not_allowed'?'callback_host_not_allowed':'challenge_failed'}}}); }
     }
     if (msg.method === 'tools/list') return reply({tools:toolList});
     if (msg.method === 'tools/call') {
@@ -263,7 +280,7 @@ const authHandler = {
         upstream.headers.set('Location',authorization.redirectTo);
         return new Response(null,{status:302,headers:upstream.headers});
       }
-      if (url.pathname === '/') return Response.json({status:'online',service:'Dot Telegram Bridge',version:'5.0.0',authentication:'OAuth',mcp:'/mcp'});
+      if (url.pathname === '/') return Response.json({status:'online',service:'Dot Telegram Bridge',version:'5.1.0',authentication:'OAuth',mcp:'/mcp'});
       return new Response('Not found',{status:404});
     } catch { return new Response('Authorization failed. Please reconnect.',{status:400}); }
   }
