@@ -54,13 +54,41 @@ function signingKey(secret) {
   if (bytes.length < 24 || bytes.length > 64) throw new Error('invalid_secret');
   return bytes;
 }
+// Use manual redirects for compatibility dates before 2026-12-22.
+// Never follow a redirect or log a callback URL, signature, or secret.
 async function signedPost(sub, body, id, env) {
-  const url = callbackURL(sub.url,env);
-  const raw = JSON.stringify(body);
-  const ts = String(Math.floor(Date.now()/1000));
-  const key = await crypto.subtle.importKey('raw',signingKey(sub.secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
-  const sig = new Uint8Array(await crypto.subtle.sign('HMAC',key,encoder.encode(`${id}.${ts}.${raw}`)));
-  return fetch(url,{method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),headers:{'Content-Type':'application/json','webhook-id':id,'webhook-timestamp':ts,'webhook-signature':'v1,'+btoa(String.fromCharCode(...sig)),'X-MCP-Subscription-Id':sub.id},body:raw});
+  let stage='callback_url';
+  let timer, controller;
+  let timedOut=false;
+  try {
+    const url=callbackURL(sub.url,env);
+    const raw=JSON.stringify(body);
+    const ts=String(Math.floor(Date.now()/1000));
+    stage='hmac_import';
+    const key=await crypto.subtle.importKey('raw',signingKey(sub.secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    console.info('MCP HMAC key imported');
+    stage='hmac_sign';
+    const sig=new Uint8Array(await crypto.subtle.sign('HMAC',key,encoder.encode(`${id}.${ts}.${raw}`)));
+    console.info('MCP HMAC signature generated');
+    stage='request_init';
+    controller=new AbortController();
+    timer=setTimeout(()=>{timedOut=true;controller.abort();},10000);
+    const request=new Request(url,{method:'POST',redirect:'manual',signal:controller.signal,headers:{'Content-Type':'application/json','webhook-id':id,'webhook-timestamp':ts,'webhook-signature':'v1,'+btoa(String.fromCharCode(...sig)),'X-MCP-Subscription-Id':sub.id},body:raw});
+    stage='fetch';
+    console.info('MCP outbound fetch start');
+    const response=await fetch(request);
+    console.info('MCP outbound HTTP',{status:response.status});
+    if(response.status>=300 && response.status<400) {
+      await response.body?.cancel();
+      throw new Error('redirect_rejected');
+    }
+    return response;
+  } catch(e) {
+    const kind=['TypeError','RangeError','AbortError','TimeoutError','OperationError','DataError','NotSupportedError','InvalidAccessError'].includes(e?.name)?e.name:'Error';
+    const reason=timedOut?'timeout':e?.message==='redirect_rejected'?'redirect_rejected':stage==='fetch'?'fetch_failed':stage.startsWith('hmac')?'signing_failed':'request_setup_failed';
+    console.warn('MCP outbound failure',{stage,kind,reason});
+    throw new Error(reason);
+  } finally {if(timer!==undefined)clearTimeout(timer);}
 }
 function equal(a,b) {
   if(typeof a!=='string'||typeof b!=='string'||a.length!==b.length) return false;
@@ -111,7 +139,7 @@ async function subscribe(p,env) {
     console.info('MCP subscription saved');
     return {id,refreshBefore:new Date(sub.expires).toISOString(),cursor:null,truncated:false};
   } catch(e) {
-    const safeReasons=['invalid_arguments','invalid_secret','callback_host_not_allowed','challenge_failed'];
+    const safeReasons=['invalid_arguments','invalid_secret','callback_host_not_allowed','challenge_failed','timeout','redirect_rejected','fetch_failed','signing_failed','request_setup_failed'];
     console.warn('MCP subscription failed',{stage,reason:safeReasons.includes(e?.message)?e.message:'unexpected_error'});
     throw e;
   }
@@ -179,12 +207,12 @@ const mcpHandler = {
     console.info('MCP method received',{method:knownMethods.includes(msg.method)?msg.method:'other',has_id:msg.id!==undefined});
     if (msg.id === undefined) return new Response(null,{status:202});
     const reply = result => Response.json({jsonrpc:'2.0',id:msg.id,result});
-    if (msg.method === 'initialize') return reply({protocolVersion:'2025-03-26',capabilities:{tools:{},events:{}},serverInfo:{name:'dot-telegram-mcp',version:'5.1.0'}});
+    if (msg.method === 'initialize') return reply({protocolVersion:'2025-03-26',capabilities:{tools:{},events:{}},serverInfo:{name:'dot-telegram-mcp',version:'5.2.0'}});
     if (msg.method === 'ping') return reply({});
     if (msg.method === 'events/list') return reply({events:[eventDefinition]});
     if (msg.method === 'events/subscribe' || msg.method === 'events/unsubscribe') {
       try { const result=await (msg.method === 'events/subscribe' ? subscribe(msg.params || {},env) : unsubscribe(msg.params || {},env)); console.info('MCP event RPC success',{method:msg.method}); return reply(result); }
-      catch(e) { const invalid=['invalid_arguments','invalid_secret'].includes(e.message); console.warn('MCP event RPC error',{method:msg.method,code:invalid?-32602:-32015}); return Response.json({jsonrpc:'2.0',id:msg.id,error:{code:invalid?-32602:-32015,message:invalid?'Invalid subscription parameters':'CallbackEndpointError',data:{reason:invalid?'invalid_arguments':e.message==='callback_host_not_allowed'?'callback_host_not_allowed':'challenge_failed'}}}); }
+      catch(e) { const invalid=['invalid_arguments','invalid_secret'].includes(e.message); console.warn('MCP event RPC error',{method:msg.method,code:invalid?-32602:-32015}); return Response.json({jsonrpc:'2.0',id:msg.id,error:{code:invalid?-32602:-32015,message:invalid?'Invalid subscription parameters':'CallbackEndpointError',data:{reason:invalid?'invalid_arguments':e.message==='callback_host_not_allowed'?'callback_host_not_allowed':e.message==='timeout'?'timeout':'challenge_failed'}}}); }
     }
     if (msg.method === 'tools/list') return reply({tools:toolList});
     if (msg.method === 'tools/call') {
@@ -193,7 +221,7 @@ const mcpHandler = {
         const args = msg.params?.arguments || {};
         switch (msg.params?.name) {
           case 'bridge_status':
-            result = {status:'online',authenticated:true,telegramConfigured:Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),webhookSecretConfigured:Boolean(env.TELEGRAM_WEBHOOK_SECRET)};
+            result = {status:'online',authenticated:true,telegramConfigured:Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),webhookSecretConfigured:Boolean(env.TELEGRAM_WEBHOOK_SECRET),version:'5.2.0'};
             break;
           case 'telegram_bot_info': result = await telegram(env,'getMe'); break;
           case 'telegram_group_info': {
@@ -280,7 +308,7 @@ const authHandler = {
         upstream.headers.set('Location',authorization.redirectTo);
         return new Response(null,{status:302,headers:upstream.headers});
       }
-      if (url.pathname === '/') return Response.json({status:'online',service:'Dot Telegram Bridge',version:'5.1.0',authentication:'OAuth',mcp:'/mcp'});
+      if (url.pathname === '/') return Response.json({status:'online',service:'Dot Telegram Bridge',version:'5.2.0',authentication:'OAuth',mcp:'/mcp'});
       return new Response('Not found',{status:404});
     } catch { return new Response('Authorization failed. Please reconnect.',{status:400}); }
   }
